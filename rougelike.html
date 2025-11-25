@@ -1,0 +1,617 @@
+(function() {
+    // --- SETUP & CLEANUP ---
+    document.body.innerHTML = "";
+    document.body.style.margin = "0";
+    document.body.style.overflow = "hidden";
+    document.body.style.backgroundColor = "#111";
+    
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    document.body.appendChild(canvas);
+
+    // --- CONSTANTS & CONFIG ---
+    const CONFIG = {
+        friction: 0.9,
+        wispSpeed: 7,
+        decayRate: 0.3, // HP lost per frame while host
+        spawnRate: 60,  // Frames between spawns
+        shakeDecay: 0.9,
+        colors: {
+            bg: '#050505',
+            wisp: '#FF004D',
+            enemy: '#F2F2F2',
+            host: '#00E436',
+            bullet: '#FFF700',
+            text: '#FFFFFF'
+        }
+    };
+
+    // --- STATE ---
+    let game = {
+        active: false,
+        over: false,
+        score: 0,
+        highScore: localStorage.getItem('host_highscore') || 0,
+        frame: 0,
+        camera: { x: 0, y: 0, shake: 0 },
+        particles: [],
+        bullets: [],
+        enemies: [],
+        texts: [],
+        player: null,
+        mouse: { x: 0, y: 0, down: false },
+        keys: { w: false, a: false, s: false, d: false, space: false }
+    };
+
+    // --- INPUT ---
+    window.addEventListener('resize', () => {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+    });
+    window.addEventListener('mousemove', e => {
+        game.mouse.x = e.clientX;
+        game.mouse.y = e.clientY;
+    });
+    window.addEventListener('mousedown', () => game.mouse.down = true);
+    window.addEventListener('mouseup', () => game.mouse.down = false);
+    window.addEventListener('keydown', e => {
+        if (e.key === ' ') handleDash();
+        if (e.key === 'w' || e.key === 'ArrowUp') game.keys.w = true;
+        if (e.key === 'a' || e.key === 'ArrowLeft') game.keys.a = true;
+        if (e.key === 's' || e.key === 'ArrowDown') game.keys.s = true;
+        if (e.key === 'd' || e.key === 'ArrowRight') game.keys.d = true;
+        if (game.over && e.key === 'Enter') resetGame();
+    });
+    window.addEventListener('keyup', e => {
+        if (e.key === 'w' || e.key === 'ArrowUp') game.keys.w = false;
+        if (e.key === 'a' || e.key === 'ArrowLeft') game.keys.a = false;
+        if (e.key === 's' || e.key === 'ArrowDown') game.keys.s = false;
+        if (e.key === 'd' || e.key === 'ArrowRight') game.keys.d = false;
+    });
+    window.addEventListener('contextmenu', e => {
+        e.preventDefault();
+        handleDash();
+    });
+
+    function handleDash() {
+        if (game.over) return;
+        if (!game.active) {
+            game.active = true;
+            return;
+        }
+        game.player.dash();
+    }
+
+    // --- MATH HELPERS ---
+    const rand = (min, max) => Math.random() * (max - min) + min;
+    const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const angle = (a, b) => Math.atan2(b.y - a.y, b.x - a.x);
+
+    // --- CLASSES ---
+    class Particle {
+        constructor(x, y, color, speed, life) {
+            this.x = x; this.y = y;
+            this.color = color;
+            this.vx = Math.cos(rand(0, Math.PI * 2)) * speed;
+            this.vy = Math.sin(rand(0, Math.PI * 2)) * speed;
+            this.life = life;
+            this.maxLife = life;
+            this.size = rand(2, 5);
+        }
+        update() {
+            this.x += this.vx;
+            this.y += this.vy;
+            this.vx *= 0.95; this.vy *= 0.95;
+            this.life--;
+        }
+        draw(ctx) {
+            ctx.fillStyle = this.color;
+            ctx.globalAlpha = this.life / this.maxLife;
+            ctx.fillRect(this.x, this.y, this.size, this.size);
+            ctx.globalAlpha = 1;
+        }
+    }
+
+    class FloatingText {
+        constructor(x, y, text, color) {
+            this.x = x; this.y = y;
+            this.text = text; this.color = color;
+            this.life = 60;
+            this.vy = -1;
+        }
+        update() { this.y += this.vy; this.life--; }
+        draw(ctx) {
+            if (this.life < 0) return;
+            ctx.fillStyle = this.color;
+            ctx.font = "bold 20px Courier New";
+            ctx.fillText(this.text, this.x, this.y);
+        }
+    }
+
+    class Bullet {
+        constructor(x, y, angle, speed, dmg, owner) {
+            this.x = x; this.y = y;
+            this.vx = Math.cos(angle) * speed;
+            this.vy = Math.sin(angle) * speed;
+            this.dmg = dmg;
+            this.owner = owner; // 'player' or 'enemy'
+            this.life = 100;
+            this.color = owner === 'player' ? CONFIG.colors.bullet : '#ff4444';
+        }
+        update() {
+            this.x += this.vx; this.y += this.vy;
+            this.life--;
+            
+            // Trail
+            if (Math.random() > 0.5) {
+                game.particles.push(new Particle(this.x, this.y, this.color, 0.5, 10));
+            }
+        }
+        draw(ctx) {
+            ctx.fillStyle = this.color;
+            ctx.beginPath();
+            ctx.arc(this.x, this.y, 3, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    class Enemy {
+        constructor(x, y) {
+            this.x = x; this.y = y;
+            this.w = 25; this.h = 25;
+            this.hp = 30 + (game.score * 0.5); // Scaling difficulty
+            this.maxHp = this.hp;
+            this.type = Math.random() > 0.8 ? 'tank' : (Math.random() > 0.6 ? 'sniper' : 'grunt');
+            this.color = CONFIG.colors.enemy;
+            this.vx = 0; this.vy = 0;
+            this.speed = this.type === 'tank' ? 1 : (this.type === 'sniper' ? 2 : 3);
+            this.cooldown = 0;
+        }
+        
+        update() {
+            // AI: Move towards player
+            let target = game.player;
+            let ang = angle(this, target);
+            let d = dist(this, target);
+
+            // Behavior
+            if (d > 100) {
+                this.vx += Math.cos(ang) * 0.2;
+                this.vy += Math.sin(ang) * 0.2;
+            } else {
+                // Back away if too close
+                this.vx -= Math.cos(ang) * 0.1;
+                this.vy -= Math.sin(ang) * 0.1;
+            }
+
+            // Physics
+            this.vx *= CONFIG.friction;
+            this.vy *= CONFIG.friction;
+            this.x += this.vx;
+            this.y += this.vy;
+
+            // Shooting
+            if (this.cooldown > 0) this.cooldown--;
+            else if (d < 600) {
+                this.shoot(ang);
+            }
+        }
+
+        shoot(ang) {
+            if (this.type === 'grunt') {
+                game.bullets.push(new Bullet(this.x, this.y, ang + rand(-0.1, 0.1), 6, 10, 'enemy'));
+                this.cooldown = 60;
+            } else if (this.type === 'tank') {
+                for (let i = -0.3; i <= 0.3; i += 0.15) {
+                    game.bullets.push(new Bullet(this.x, this.y, ang + i, 5, 10, 'enemy'));
+                }
+                this.cooldown = 120;
+            } else if (this.type === 'sniper') {
+                game.bullets.push(new Bullet(this.x, this.y, ang, 12, 25, 'enemy'));
+                this.cooldown = 90;
+            }
+        }
+
+        draw(ctx) {
+            ctx.save();
+            ctx.translate(this.x, this.y);
+            ctx.fillStyle = this.color;
+            ctx.fillRect(-this.w/2, -this.h/2, this.w, this.h);
+            
+            // Draw Type Indicator
+            ctx.fillStyle = '#000';
+            if(this.type === 'tank') ctx.fillRect(-5, -5, 10, 10);
+            if(this.type === 'sniper') ctx.beginPath(), ctx.arc(0,0,5,0,Math.PI*2), ctx.fill();
+            
+            // Health bar
+            ctx.fillStyle = 'red';
+            ctx.fillRect(-15, -20, 30, 4);
+            ctx.fillStyle = '#0f0';
+            ctx.fillRect(-15, -20, 30 * (this.hp / this.maxHp), 4);
+            ctx.restore();
+        }
+
+        hit(dmg) {
+            this.hp -= dmg;
+            game.texts.push(new FloatingText(this.x, this.y, dmg, '#fff'));
+            if (this.hp <= 0) return true; // Dead
+            return false;
+        }
+    }
+
+    class Player {
+        constructor() {
+            this.x = canvas.width / 2;
+            this.y = canvas.height / 2;
+            this.vx = 0; this.vy = 0;
+            this.state = 'wisp'; // 'wisp' or 'host'
+            this.hostData = null; // { hp, maxHp, type, color }
+            this.dashCooldown = 0;
+            this.dashTime = 0;
+            this.angle = 0;
+            this.weaponCooldown = 0;
+        }
+
+        update() {
+            // Input Movement
+            let ax = 0; let ay = 0;
+            if (game.keys.w) ay = -1;
+            if (game.keys.s) ay = 1;
+            if (game.keys.a) ax = -1;
+            if (game.keys.d) ax = 1;
+
+            // Normalize
+            if (ax !== 0 || ay !== 0) {
+                let len = Math.hypot(ax, ay);
+                ax /= len; ay /= len;
+            }
+
+            let speed = this.state === 'wisp' ? CONFIG.wispSpeed : (this.hostData.type === 'tank' ? 3 : 5);
+            
+            // Dash Physics override
+            if (this.dashTime > 0) {
+                this.dashTime--;
+                // Checking collision during dash
+                for (let i = game.enemies.length - 1; i >= 0; i--) {
+                    let e = game.enemies[i];
+                    if (dist(this, e) < 40) {
+                        this.possess(e, i);
+                        break;
+                    }
+                }
+            } else {
+                this.vx += ax * 0.8;
+                this.vy += ay * 0.8;
+                this.vx *= CONFIG.friction;
+                this.vy *= CONFIG.friction;
+            }
+
+            this.x += this.vx;
+            this.y += this.vy;
+
+            // Boundary
+            this.x = Math.max(20, Math.min(canvas.width - 20, this.x));
+            this.y = Math.max(20, Math.min(canvas.height - 20, this.y));
+
+            // Mouse Angle
+            this.angle = Math.atan2(game.mouse.y - this.y, game.mouse.x - this.x);
+
+            // Wisp Logic
+            if (this.state === 'wisp') {
+                if (this.dashCooldown > 0) this.dashCooldown--;
+            }
+            // Host Logic
+            else {
+                this.hostData.hp -= CONFIG.decayRate;
+                this.weaponCooldown--;
+
+                if (this.hostData.hp <= 0) {
+                    this.eject();
+                }
+
+                if (game.mouse.down && this.weaponCooldown <= 0) {
+                    this.shoot();
+                }
+            }
+        }
+
+        dash() {
+            if (this.state === 'wisp' && this.dashCooldown <= 0) {
+                let ang = this.angle;
+                this.vx = Math.cos(ang) * 25;
+                this.vy = Math.sin(ang) * 25;
+                this.dashTime = 10;
+                this.dashCooldown = 30;
+                game.camera.shake = 5;
+                // Effects
+                for(let i=0; i<10; i++) game.particles.push(new Particle(this.x, this.y, CONFIG.colors.wisp, 3, 20));
+            } else if (this.state === 'host') {
+                this.eject();
+            }
+        }
+
+        possess(enemy, index) {
+            // Screen freeze
+            game.camera.shake = 20;
+            
+            // Remove enemy
+            game.enemies.splice(index, 1);
+            
+            // Set state
+            this.state = 'host';
+            this.hostData = {
+                hp: enemy.hp,
+                maxHp: enemy.maxHp,
+                type: enemy.type,
+                color: CONFIG.colors.host
+            };
+            
+            // Heal bonus for possession
+            this.hostData.hp = Math.min(this.hostData.hp + 20, this.hostData.maxHp);
+            
+            // Explosion effect
+            for (let i = 0; i < 20; i++) {
+                game.particles.push(new Particle(this.x, this.y, '#fff', 5, 30));
+            }
+            game.texts.push(new FloatingText(this.x, this.y - 40, "POSSESSED!", "#0f0"));
+        }
+
+        eject() {
+            this.state = 'wisp';
+            this.dashCooldown = 10;
+            this.vx = Math.cos(this.angle) * -5; // Kickback
+            this.vy = Math.sin(this.angle) * -5;
+            
+            // Visuals
+            game.camera.shake = 10;
+            for(let i=0; i<15; i++) game.particles.push(new Particle(this.x, this.y, CONFIG.colors.host, 4, 25));
+        }
+
+        shoot() {
+            let type = this.hostData.type;
+            if (type === 'grunt') {
+                game.bullets.push(new Bullet(this.x, this.y, this.angle + rand(-0.05, 0.05), 15, 10, 'player'));
+                this.weaponCooldown = 8;
+                game.camera.shake = 2;
+            } else if (type === 'tank') {
+                for(let i=0; i<5; i++) {
+                    game.bullets.push(new Bullet(this.x, this.y, this.angle + rand(-0.4, 0.4), 12, 8, 'player'));
+                }
+                this.weaponCooldown = 25;
+                this.vx -= Math.cos(this.angle)*5; this.vy -= Math.sin(this.angle)*5; // Recoil
+                game.camera.shake = 10;
+            } else if (type === 'sniper') {
+                game.bullets.push(new Bullet(this.x, this.y, this.angle, 30, 60, 'player'));
+                this.weaponCooldown = 45;
+                game.camera.shake = 15;
+            }
+        }
+
+        draw(ctx) {
+            ctx.save();
+            ctx.translate(this.x, this.y);
+            ctx.rotate(this.angle);
+
+            if (this.state === 'wisp') {
+                // Draw Wisp
+                ctx.fillStyle = CONFIG.colors.wisp;
+                ctx.beginPath();
+                ctx.moveTo(10, 0);
+                ctx.lineTo(-10, 7);
+                ctx.lineTo(-5, 0);
+                ctx.lineTo(-10, -7);
+                ctx.fill();
+                
+                // Glow
+                ctx.shadowBlur = 15;
+                ctx.shadowColor = CONFIG.colors.wisp;
+                ctx.fill();
+            } else {
+                // Draw Host Body
+                ctx.shadowBlur = 0;
+                ctx.fillStyle = this.hostData.color;
+                ctx.fillRect(-15, -15, 30, 30);
+                
+                // Gun
+                ctx.fillStyle = '#555';
+                ctx.fillRect(0, -5, 25, 10);
+                
+                // Decay Bar
+                ctx.fillStyle = '#333';
+                ctx.fillRect(-20, 25, 40, 5);
+                ctx.fillStyle = CONFIG.colors.wisp;
+                ctx.fillRect(-20, 25, 40 * (this.hostData.hp / this.hostData.maxHp), 5);
+            }
+            ctx.restore();
+        }
+    }
+
+    // --- GAME LOOP FUNCTIONS ---
+    function resetGame() {
+        game.score = 0;
+        game.active = false;
+        game.over = false;
+        game.particles = [];
+        game.bullets = [];
+        game.enemies = [];
+        game.texts = [];
+        game.player = new Player();
+    }
+
+    function spawnEnemy() {
+        // Spawn edges
+        let side = Math.floor(rand(0, 4));
+        let x, y;
+        if (side === 0) { x = rand(0, canvas.width); y = -50; }
+        else if (side === 1) { x = canvas.width + 50; y = rand(0, canvas.height); }
+        else if (side === 2) { x = rand(0, canvas.width); y = canvas.height + 50; }
+        else { x = -50; y = rand(0, canvas.height); }
+        
+        game.enemies.push(new Enemy(x, y));
+    }
+
+    function update() {
+        if (!game.active || game.over) return;
+
+        game.frame++;
+
+        // Spawner
+        let rate = Math.max(20, CONFIG.spawnRate - Math.floor(game.score / 50));
+        if (game.frame % rate === 0) spawnEnemy();
+
+        game.player.update();
+
+        // Shake decay
+        game.camera.shake *= CONFIG.shakeDecay;
+        if (game.camera.shake < 0.5) game.camera.shake = 0;
+
+        // Bullets
+        for (let i = game.bullets.length - 1; i >= 0; i--) {
+            let b = game.bullets[i];
+            b.update();
+            
+            // Collision
+            if (b.owner === 'player') {
+                for (let j = game.enemies.length - 1; j >= 0; j--) {
+                    let e = game.enemies[j];
+                    if (dist(b, e) < 20) {
+                        if (e.hit(b.dmg)) {
+                            // Enemy Death
+                            game.enemies.splice(j, 1);
+                            game.score += 10;
+                            for(let k=0; k<10; k++) game.particles.push(new Particle(e.x, e.y, CONFIG.colors.enemy, 3, 20));
+                            // Restore host hp slightly on kill
+                            if(game.player.state === 'host') {
+                                game.player.hostData.hp = Math.min(game.player.hostData.hp + 5, game.player.hostData.maxHp);
+                                game.texts.push(new FloatingText(game.player.x, game.player.y, "+HP", "#0f0"));
+                            }
+                        }
+                        b.life = 0;
+                        break;
+                    }
+                }
+            } else {
+                // Enemy bullet hits player
+                if (dist(b, game.player) < 15) {
+                    if (game.player.state === 'host') {
+                        game.player.hostData.hp -= 10;
+                        game.camera.shake = 10;
+                        b.life = 0;
+                        game.texts.push(new FloatingText(game.player.x, game.player.y, "-10", "red"));
+                    } else if (game.player.state === 'wisp') {
+                        // DEATH
+                        gameOver();
+                    }
+                }
+            }
+
+            if (b.life <= 0 || b.x < 0 || b.x > canvas.width || b.y < 0 || b.y > canvas.height) {
+                game.bullets.splice(i, 1);
+            }
+        }
+
+        // Enemies
+        for (let i = game.enemies.length - 1; i >= 0; i--) {
+            let e = game.enemies[i];
+            e.update();
+            
+            // Collision with player body (Contact Damage)
+            if (dist(e, game.player) < 25) {
+                if (game.player.state === 'host') {
+                    game.player.hostData.hp -= 0.5; // Continuous contact dmg
+                } else if (game.player.state === 'wisp' && game.player.dashTime <= 0) {
+                    gameOver();
+                }
+            }
+        }
+
+        // Particles & Text
+        game.particles.forEach((p, i) => { p.update(); if (p.life <= 0) game.particles.splice(i, 1); });
+        game.texts.forEach((t, i) => { t.update(); if (t.life <= 0) game.texts.splice(i, 1); });
+    }
+
+    function gameOver() {
+        game.over = true;
+        game.camera.shake = 40;
+        if (game.score > game.highScore) {
+            game.highScore = game.score;
+            localStorage.setItem('host_highscore', game.highScore);
+        }
+        // Death explosion
+        for(let i=0; i<50; i++) game.particles.push(new Particle(game.player.x, game.player.y, '#fff', 8, 60));
+    }
+
+    function draw() {
+        // Clear & Shake
+        ctx.fillStyle = CONFIG.colors.bg;
+        ctx.save();
+        let dx = (Math.random() - 0.5) * game.camera.shake;
+        let dy = (Math.random() - 0.5) * game.camera.shake;
+        ctx.translate(dx, dy);
+        ctx.fillRect(-dx, -dy, canvas.width, canvas.height); // Clear screen
+
+        // Draw Game
+        if (game.active) {
+            // Grid Lines
+            ctx.strokeStyle = '#1a1a1a';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            for(let x=0; x<canvas.width; x+=100) { ctx.moveTo(x,0); ctx.lineTo(x,canvas.height); }
+            for(let y=0; y<canvas.height; y+=100) { ctx.moveTo(0,y); ctx.lineTo(canvas.width,y); }
+            ctx.stroke();
+
+            game.particles.forEach(p => p.draw(ctx));
+            game.enemies.forEach(e => e.draw(ctx));
+            game.bullets.forEach(b => b.draw(ctx));
+            if (!game.over) game.player.draw(ctx);
+            game.texts.forEach(t => t.draw(ctx));
+
+            // HUD
+            ctx.fillStyle = '#fff';
+            ctx.font = "20px Courier New";
+            ctx.fillText("SCORE: " + game.score, 20, 30);
+            ctx.fillText("HIGH: " + game.highScore, 20, 55);
+            
+            // Tutorial
+            if (game.score < 50) {
+                ctx.fillStyle = 'rgba(255,255,255,0.3)';
+                ctx.textAlign = 'center';
+                ctx.fillText("DASH INTO ENEMIES (SPACE) TO POSSESS", canvas.width/2, canvas.height - 50);
+                ctx.textAlign = 'left';
+            }
+        } else {
+            // Main Menu
+            ctx.fillStyle = '#fff';
+            ctx.textAlign = 'center';
+            ctx.font = "bold 80px Arial";
+            ctx.fillText("HOST", canvas.width/2, canvas.height/2 - 50);
+            ctx.font = "30px Courier New";
+            ctx.fillText("Right Click or Space to Dash/Possess", canvas.width/2, canvas.height/2 + 20);
+            ctx.fillText("Click screen to start", canvas.width/2, canvas.height/2 + 60);
+        }
+
+        if (game.over) {
+            ctx.fillStyle = 'rgba(0,0,0,0.7)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#ff004d';
+            ctx.textAlign = 'center';
+            ctx.font = "bold 60px Arial";
+            ctx.fillText("HOST DESTROYED", canvas.width/2, canvas.height/2);
+            ctx.fillStyle = '#fff';
+            ctx.font = "30px Courier New";
+            ctx.fillText("Final Score: " + game.score, canvas.width/2, canvas.height/2 + 50);
+            ctx.fillText("Press ENTER to restart", canvas.width/2, canvas.height/2 + 90);
+        }
+
+        ctx.restore();
+        requestAnimationFrame(draw);
+        update();
+    }
+
+    // Start
+    resetGame();
+    requestAnimationFrame(draw);
+
+})();
